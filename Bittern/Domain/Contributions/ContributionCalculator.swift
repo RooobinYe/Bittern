@@ -140,9 +140,10 @@ enum ContributionCalculator {
 /// solving fractional holdings by water-filling at each leaf.
 ///
 /// Objective: `weightedRMSDrift(V + s) + λ · (budget − Σ s)` (ties break toward
-/// higher spend). Pruning uses the exact continuous water-filling relaxation on
-/// the remaining spendable holdings, which is convex in each share count so
-/// outward walks can stop as soon as either side exceeds the incumbent.
+/// higher spend, then deterministically by share counts). Pruning uses the
+/// exact continuous water-filling relaxation on the remaining spendable
+/// holdings, which is convex in each share count so outward walks can stop as
+/// soon as either side exceeds the incumbent.
 private struct ContributionSearch {
     private static let moneyEpsilon = 1e-6
     private static let ratioEpsilon = 1e-12
@@ -409,14 +410,26 @@ private struct ContributionSearch {
     ) {
         let leaf = evaluateLeaf(post: post, spendSoFar: spendSoFar, remaining: remaining)
         let improved = leaf.objective < bestObjective - Self.moneyEpsilon
-        let tiedButFuller = abs(leaf.objective - bestObjective) <= Self.moneyEpsilon
-            && leaf.totalSpend > bestSpend + Self.moneyEpsilon
-        if improved || tiedButFuller {
+        let tiedObjective = abs(leaf.objective - bestObjective) <= Self.moneyEpsilon
+        let fuller = tiedObjective && leaf.totalSpend > bestSpend + Self.moneyEpsilon
+        let tiedSpend = tiedObjective && abs(leaf.totalSpend - bestSpend) <= Self.moneyEpsilon
+        let preferredTie = tiedSpend && Self.isPreferredTie(counts, over: bestCounts)
+        if improved || fuller || preferredTie {
             bestObjective = min(bestObjective, leaf.objective)
-            bestSpend = leaf.totalSpend
+            bestSpend = improved ? leaf.totalSpend : max(bestSpend, leaf.totalSpend)
             bestCounts = counts
             bestSpends = leaf.spends
         }
+    }
+
+    /// Budget-independent tie-breaker when two plans have identical objective
+    /// and spend, so search order (which depends on the budget ceiling) cannot
+    /// change the winning orders.
+    private static func isPreferredTie(_ candidate: [Int], over incumbent: [Int]) -> Bool {
+        for index in candidate.indices where candidate[index] != incumbent[index] {
+            return candidate[index] > incumbent[index]
+        }
+        return false
     }
 
     private func evaluateLeaf(

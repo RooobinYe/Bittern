@@ -132,6 +132,38 @@ struct ContributionCalculatorTests {
         #expect(abs(at449.holdings[3].actualSpend - at460.holdings[3].actualSpend) < 1e-6)
     }
 
+    @Test func breaksExactObjectiveAndSpendTiesIndependentlyOfBudget() throws {
+        let elected = [
+            input("A", value: 30, price: 30, target: 25),
+            input("B", value: 90, price: 30, target: 75)
+        ]
+
+        let at80 = try #require(ContributionCalculator.calculate(elected: elected, contributionAmount: 80))
+        let at61 = try #require(ContributionCalculator.calculate(elected: elected, contributionAmount: 61))
+        let at60 = try #require(ContributionCalculator.calculate(elected: elected, contributionAmount: 60))
+
+        #expect(abs(at80.investedAmount - 60) < 1e-6)
+        #expect(at61.holdings.map(\.shareOrder) == at80.holdings.map(\.shareOrder))
+        #expect(at60.holdings.map(\.shareOrder) == at80.holdings.map(\.shareOrder))
+    }
+
+    @Test func deploysIntoOverweightCoreWholeShareWhenUnderweightIsUnaffordable() throws {
+        let outcome = try #require(
+            ContributionCalculator.calculate(
+                elected: [
+                    input("A", value: 9_500, price: 100, target: 80),
+                    input("B", value: 500, price: 600, target: 20)
+                ],
+                contributionAmount: 500
+            )
+        )
+
+        #expect(outcome.holdings[0].shareOrder == 5)
+        #expect(outcome.holdings[1].shareOrder == 0)
+        #expect(abs(outcome.investedAmount - 500) < 1e-6)
+        #expect(outcome.residualCash < 1e-6)
+    }
+
     @Test func unaffordableShareBecomesResidualCash() throws {
         let outcome = try #require(
             ContributionCalculator.calculate(
