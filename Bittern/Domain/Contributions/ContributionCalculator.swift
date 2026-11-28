@@ -6,17 +6,17 @@
 import Foundation
 
 /// Pure contribution math. Terminology follows CONTEXT.md: the Contribution
-/// Pool is the denominator of every Target Percentage, Buy Amounts are
-/// dollar-space and never negative, Optimal Share Search picks the Share
-/// Orders with the least Misallocation — the dollar distance between actual
-/// spends and Buy Amounts — and whatever it leaves unspent is Residual Cash.
+/// Amount is a budget ceiling (`Σ spend ≤ amount`), Optimal Share Search
+/// jointly chooses whole-share counts and fractional water-filled spends to
+/// minimize post-contribution weighted RMS drift plus a cash-deployment
+/// penalty, and whatever stays unspent is Residual Cash.
 enum ContributionCalculator {
     struct ElectedHoldingInput {
         let id: String
         let marketValue: Double
         let price: Double
-        /// Shares-denominated holdings floor to whole shares; token-denominated
-        /// holdings (crypto) spend their Buy Amount exactly.
+        /// Shares-denominated holdings buy whole shares; token-denominated
+        /// holdings (crypto) buy exact dollar amounts.
         let usesWholeShares: Bool
         /// 0–100 scale, as entered by the user.
         let targetPercent: Double
@@ -25,7 +25,6 @@ enum ContributionCalculator {
 
     struct HoldingOutcome {
         let id: String
-        let buyAmount: Double
         /// Whole shares to order; nil for token-denominated holdings.
         let shareOrder: Int?
         let actualSpend: Double
@@ -38,7 +37,6 @@ enum ContributionCalculator {
         let holdings: [HoldingOutcome]
         let investedAmount: Double
         let residualCash: Double
-        let usedGapAllocation: Bool
         /// True when the safety node cap stopped the search before it could
         /// prove the returned incumbent is optimal.
         let isEstimated: Bool
@@ -48,9 +46,12 @@ enum ContributionCalculator {
     /// floating-point error in sums of user-entered decimals.
     static let targetSumTolerance = 1e-6
 
-    /// Below this many dollars an ideal buy is floating-point noise, not a
-    /// genuinely unreachable target.
-    private static let moneyEpsilon = 1e-6
+    /// Weight λ on unspent cash in `weightedRMSDrift(s) + λ · (budget − spend)`.
+    /// Chosen to favor deploying regular contributions while protecting small-
+    /// weight holdings from distortion. Because the budget only enters as a
+    /// constant offset, the ranking of candidate orders is independent of the
+    /// budget ceiling (budget consistency).
+    static let residualCashWeight = 1.5
 
     static func calculate(
         elected: [ElectedHoldingInput],
@@ -59,7 +60,7 @@ enum ContributionCalculator {
         guard contributionAmount.isFinite,
               contributionAmount > 0,
               !elected.isEmpty,
-              // The Contribution Pool is a sum, so it needs one currency.
+              // The portfolio pool is a sum, so it needs one currency.
               Set(elected.map(\.currencyCode)).count == 1
         else {
             return nil
@@ -80,56 +81,23 @@ enum ContributionCalculator {
         let targetSum = elected.reduce(0) { $0 + $1.targetPercent }
         guard abs(targetSum - 100) <= targetSumTolerance else { return nil }
 
-        let contributionPool = elected.reduce(contributionAmount) { $0 + $1.marketValue }
-        let idealBuys = elected.map { input in
-            (input.targetPercent / 100) * contributionPool - input.marketValue
-        }
+        let weights = elected.map { $0.targetPercent / 100 }
+        let values = elected.map(\.marketValue)
+        let prices = elected.map(\.price)
+        let usesWholeShares = elected.map(\.usesWholeShares)
 
-        let usedGapAllocation = idealBuys.contains { $0 < -moneyEpsilon }
-        let buyAmounts: [Double]
-        if usedGapAllocation {
-            let gaps = idealBuys.map { max(0, $0) }
-            let totalGap = gaps.reduce(0, +)
-            guard totalGap > 0 else { return nil }
-            buyAmounts = gaps.map { contributionAmount * $0 / totalGap }
-        } else {
-            buyAmounts = idealBuys.map { max(0, $0) }
-        }
+        var search = ContributionSearch(
+            values: values,
+            weights: weights,
+            prices: prices,
+            usesWholeShares: usesWholeShares,
+            budget: contributionAmount,
+            residualCashWeight: residualCashWeight
+        )
+        let searchResult = search.run()
 
-        var spends = [Double](repeating: 0, count: elected.count)
-        var shareOrders = [Int?](repeating: nil, count: elected.count)
-        var searchIndices: [Int] = []
-        var shareBudget = contributionAmount
-        var isEstimated = false
-
-        for (index, input) in elected.enumerated() {
-            if input.usesWholeShares {
-                shareOrders[index] = 0
-                // A zero-Buy-Amount holding is over target and is never bought.
-                if buyAmounts[index] > moneyEpsilon {
-                    searchIndices.append(index)
-                }
-            } else {
-                spends[index] = buyAmounts[index]
-                shareBudget -= buyAmounts[index]
-            }
-        }
-        shareBudget = max(0, shareBudget)
-
-        if !searchIndices.isEmpty {
-            var search = ShareSearch(
-                prices: searchIndices.map { elected[$0].price },
-                buyAmounts: searchIndices.map { buyAmounts[$0] },
-                budget: shareBudget
-            )
-            let searchResult = search.run()
-            isEstimated = searchResult.isEstimated
-            for (slot, index) in searchIndices.enumerated() {
-                shareOrders[index] = searchResult.counts[slot]
-                spends[index] = Double(searchResult.counts[slot]) * elected[index].price
-            }
-        }
-
+        let spends = searchResult.spends
+        let shareOrders = searchResult.shareOrders
         let investedAmount = spends.reduce(0, +)
         let postTotal = elected.enumerated().reduce(0.0) { total, item in
             total + item.element.marketValue + spends[item.offset]
@@ -138,7 +106,6 @@ enum ContributionCalculator {
         let outcomes = elected.enumerated().map { index, input in
             HoldingOutcome(
                 id: input.id,
-                buyAmount: buyAmounts[index],
                 shareOrder: shareOrders[index],
                 actualSpend: spends[index],
                 postContributionPercent: postTotal > 0
@@ -151,186 +118,491 @@ enum ContributionCalculator {
             holdings: outcomes,
             investedAmount: investedAmount,
             residualCash: max(0, contributionAmount - investedAmount),
-            usedGapAllocation: usedGapAllocation,
-            isEstimated: isEstimated
+            isEstimated: searchResult.isEstimated
         )
+    }
+
+    /// Weighted RMS dollar drift of a post-contribution portfolio against its
+    /// target weights: `√(Σ_{w_i > 0} ((v_i − w_i · P)² / w_i))`.
+    static func weightedRMSDrift(postValues: [Double], weights: [Double]) -> Double {
+        let total = postValues.reduce(0, +)
+        guard total > 0 else { return 0 }
+        var sum = 0.0
+        for index in postValues.indices where weights[index] > 0 {
+            let diff = postValues[index] - weights[index] * total
+            sum += (diff * diff) / weights[index]
+        }
+        return sum.squareRoot()
     }
 }
 
-/// Optimal Share Search: branch-and-bound over whole-share counts. A completed
-/// search proves the minimum Misallocation — Σ|spend − Buy Amount| in dollars,
-/// where a shortfall dollar, an overshoot dollar, and an unspent dollar all
-/// cost the same — breaking ties toward less Residual Cash. A node-cap exit
-/// returns the incumbent marked as estimated. The search is seeded with the
-/// previous greedy plan, so that estimate is never worse than greedy did.
-private struct ShareSearch {
+/// Optimal Share Search: branch-and-bound over whole-share counts, jointly
+/// solving fractional holdings by water-filling at each leaf.
+///
+/// Objective: `weightedRMSDrift(V + s) + λ · (budget − Σ s)` (ties break toward
+/// higher spend). Pruning uses the exact continuous water-filling relaxation on
+/// the remaining spendable holdings, which is convex in each share count so
+/// outward walks can stop as soon as either side exceeds the incumbent.
+private struct ContributionSearch {
     private static let moneyEpsilon = 1e-6
-    /// Backstop for adversarial price patterns (e.g. a sub-dollar share
-    /// price against a four-digit one). Realistic portfolios explore a few
-    /// hundred nodes; hitting the cap returns the incumbent plan.
+    private static let ratioEpsilon = 1e-12
+    /// Backstop for adversarial inputs. Typical portfolios explore fewer than
+    /// a few dozen nodes; hitting the cap returns the incumbent as estimated.
     private static let nodeCap = 200_000
 
+    private let values: [Double]
+    private let weights: [Double]
     private let prices: [Double]
-    private let buyAmounts: [Double]
+    private let usesWholeShares: [Bool]
     private let budget: Double
-    /// Slots ordered by price descending so the most budget-constraining
-    /// decisions branch first.
-    private let order: [Int]
-    /// suffixBuy[depth] = Σ Buy Amounts of order[depth...]; grounds the
-    /// "money not spendable is Misallocation" lower bound.
-    private let suffixBuy: [Double]
+    private let lambda: Double
+    private let zeroTargetValue: Double
 
+    /// Positive-weight whole-share indices, ordered by price descending so the
+    /// most budget-constraining decisions branch first.
+    private let wholeIndices: [Int]
+    /// Positive-weight fractional (token-denominated) indices.
+    private let fractionalIndices: [Int]
+    private let allFractional: Bool
+
+    private var bestObjective = Double.infinity
+    private var bestSpend = 0.0
     private var bestCounts: [Int]
-    private var bestCost: Double
-    private var bestSpend: Double
+    private var bestSpends: [Double]
     private var nodesVisited = 0
     private var didReachNodeCap = false
 
     struct Result {
-        let counts: [Int]
+        let shareOrders: [Int?]
+        let spends: [Double]
         let isEstimated: Bool
     }
 
-    init(prices: [Double], buyAmounts: [Double], budget: Double) {
+    init(
+        values: [Double],
+        weights: [Double],
+        prices: [Double],
+        usesWholeShares: [Bool],
+        budget: Double,
+        residualCashWeight: Double
+    ) {
+        self.values = values
+        self.weights = weights
         self.prices = prices
-        self.buyAmounts = buyAmounts
+        self.usesWholeShares = usesWholeShares
         self.budget = budget
+        self.lambda = residualCashWeight
 
-        let sorted = prices.indices.sorted { lhs, rhs in
+        var zeroValue = 0.0
+        var whole: [Int] = []
+        var fractional: [Int] = []
+        for index in values.indices {
+            if weights[index] <= 0 {
+                zeroValue += values[index]
+            } else if usesWholeShares[index] {
+                whole.append(index)
+            } else {
+                fractional.append(index)
+            }
+        }
+        zeroTargetValue = zeroValue
+        wholeIndices = whole.sorted { lhs, rhs in
             prices[lhs] == prices[rhs] ? lhs < rhs : prices[lhs] > prices[rhs]
         }
-        order = sorted
+        fractionalIndices = fractional
+        allFractional = whole.isEmpty
 
-        var suffix = [Double](repeating: 0, count: sorted.count + 1)
-        for depth in stride(from: sorted.count - 1, through: 0, by: -1) {
-            suffix[depth] = suffix[depth + 1] + buyAmounts[sorted[depth]]
-        }
-        suffixBuy = suffix
-
-        let seed = Self.greedyPlan(prices: prices, buyAmounts: buyAmounts, budget: budget)
-        bestCounts = seed
-        bestCost = zip(seed, prices.indices).reduce(0) { total, item in
-            total + abs(Double(item.0) * prices[item.1] - buyAmounts[item.1])
-        }
-        bestSpend = zip(seed, prices).reduce(0) { $0 + Double($1.0) * $1.1 }
+        bestCounts = [Int](repeating: 0, count: values.count)
+        bestSpends = [Double](repeating: 0, count: values.count)
     }
 
     mutating func run() -> Result {
-        var counts = bestCounts
-        search(depth: 0, counts: &counts, cost: 0, remaining: budget)
-        return Result(counts: bestCounts, isEstimated: didReachNodeCap)
+        seedIncumbent()
+
+        if !wholeIndices.isEmpty {
+            var counts = [Int](repeating: 0, count: values.count)
+            var post = values
+            search(depth: 0, counts: &counts, post: &post, spendSoFar: 0, remaining: budget)
+        }
+
+        let shareOrders: [Int?] = values.indices.map { index in
+            usesWholeShares[index] ? bestCounts[index] : nil
+        }
+        return Result(
+            shareOrders: shareOrders,
+            spends: bestSpends,
+            isEstimated: didReachNodeCap
+        )
     }
 
-    /// The pre-search incumbent: floor every Buy Amount, then re-deploy the
-    /// leftovers one share at a time to the largest remaining deficit.
-    private static func greedyPlan(prices: [Double], buyAmounts: [Double], budget: Double) -> [Int] {
-        // The epsilon keeps a mathematically whole number of shares from
-        // flooring one share short after float division.
-        var counts = prices.indices.map { Int((buyAmounts[$0] / prices[$0] + 1e-9).rounded(.down)) }
-        var remaining = budget - prices.indices.reduce(0) { $0 + Double(counts[$1]) * prices[$1] }
+    /// Seeds the incumbent with the zero-share plan and a water-filling +
+    /// greedy-refinement plan, so even a node-cap exit returns a strong plan.
+    private mutating func seedIncumbent() {
+        let zeroCounts = [Int](repeating: 0, count: values.count)
+        considerLeaf(counts: zeroCounts, post: values, spendSoFar: 0, remaining: budget)
 
-        while true {
-            var bestIndex: Int?
-            var bestDeficit = -Double.infinity
-            for index in prices.indices where prices[index] <= remaining + 1e-9 {
-                let deficit = buyAmounts[index] - Double(counts[index]) * prices[index]
-                if deficit > bestDeficit {
-                    bestDeficit = deficit
-                    bestIndex = index
+        guard !wholeIndices.isEmpty else { return }
+
+        let allSpendable = wholeIndices + fractionalIndices
+        let (_, rootWaterLevel) = continuousRelaxation(
+            post: values,
+            available: allSpendable,
+            spendSoFar: 0,
+            remaining: budget
+        )
+
+        var counts = zeroCounts
+        var post = values
+        var spendSoFar = 0.0
+        var remaining = budget
+
+        for index in wholeIndices {
+            let idealBuy = max(0, rootWaterLevel * weights[index] - values[index])
+            let count = min(
+                Self.wholeShareFloor(remaining / prices[index]),
+                Self.wholeShareFloor(idealBuy / prices[index])
+            )
+            if count > 0 {
+                let spend = Double(count) * prices[index]
+                counts[index] = count
+                post[index] = values[index] + spend
+                spendSoFar += spend
+                remaining -= spend
+            }
+        }
+
+        considerLeaf(counts: counts, post: post, spendSoFar: spendSoFar, remaining: remaining)
+
+        // Greedy one-share hill climb to tighten the initial incumbent.
+        let maxSteps = wholeIndices.count * 2
+        for _ in 0..<maxSteps {
+            let currentObjective = evaluateLeaf(
+                post: post,
+                spendSoFar: spendSoFar,
+                remaining: remaining
+            ).objective
+
+            var bestNextIndex: Int?
+            var bestNextObjective = currentObjective
+
+            for index in wholeIndices where prices[index] <= remaining + 1e-9 {
+                let price = prices[index]
+                post[index] += price
+                let candidate = evaluateLeaf(
+                    post: post,
+                    spendSoFar: spendSoFar + price,
+                    remaining: remaining - price
+                ).objective
+                post[index] -= price
+
+                if candidate < bestNextObjective - Self.moneyEpsilon {
+                    bestNextObjective = candidate
+                    bestNextIndex = index
                 }
             }
-            guard let bestIndex else { break }
-            counts[bestIndex] += 1
-            remaining -= prices[bestIndex]
+
+            guard let chosen = bestNextIndex else { break }
+            counts[chosen] += 1
+            post[chosen] += prices[chosen]
+            spendSoFar += prices[chosen]
+            remaining -= prices[chosen]
+            considerLeaf(counts: counts, post: post, spendSoFar: spendSoFar, remaining: remaining)
         }
-        return counts
     }
 
-    private mutating func search(depth: Int, counts: inout [Int], cost: Double, remaining: Double) {
+    private mutating func search(
+        depth: Int,
+        counts: inout [Int],
+        post: inout [Double],
+        spendSoFar: Double,
+        remaining: Double
+    ) {
         if nodesVisited >= Self.nodeCap {
             didReachNodeCap = true
             return
         }
         nodesVisited += 1
 
-        if depth == order.count {
-            let spend = budget - remaining
-            let improved = cost < bestCost - Self.moneyEpsilon
-            let tiedButFuller = abs(cost - bestCost) <= Self.moneyEpsilon
-                && spend > bestSpend + Self.moneyEpsilon
-            if improved || tiedButFuller {
-                bestCost = min(bestCost, cost)
-                bestSpend = spend
-                bestCounts = counts
-            }
+        if depth == wholeIndices.count {
+            considerLeaf(counts: counts, post: post, spendSoFar: spendSoFar, remaining: remaining)
             return
         }
 
-        if cost + lowerBound(depth: depth, remaining: remaining) > bestCost + Self.moneyEpsilon {
+        let available = Array(wholeIndices[depth...]) + fractionalIndices
+        let (lowerBound, waterLevel) = continuousRelaxation(
+            post: post,
+            available: available,
+            spendSoFar: spendSoFar,
+            remaining: remaining
+        )
+        if lowerBound > bestObjective + Self.moneyEpsilon {
             return
         }
 
-        let slot = order[depth]
+        let slot = wholeIndices[depth]
         let price = prices[slot]
-        let buyAmount = buyAmounts[slot]
+        let maxAffordable = Self.wholeShareFloor(remaining / price)
+        let idealBuy = max(0, waterLevel * weights[slot] - post[slot])
+        let floorCount = min(maxAffordable, Self.wholeShareFloor(idealBuy / price))
 
-        let floorCount = Int((buyAmount / price + 1e-9).rounded(.down))
-        let hasRemainder = buyAmount - Double(floorCount) * price > Self.moneyEpsilon
-        // Anything past the first overshoot share only adds Misallocation.
-        let ceilCount = hasRemainder ? floorCount + 1 : floorCount
-        let maxAffordable = Int((remaining / price + 1e-9).rounded(.down))
-        let upper = min(ceilCount, maxAffordable)
+        let childAvailable = Array(wholeIndices[(depth + 1)...]) + fractionalIndices
+        var below = floorCount
+        var above = floorCount + 1
 
-        let ideal = max(0, min(upper, Int((buyAmount / price).rounded())))
-        var below = ideal
-        var above = ideal + 1
-
-        // Two-pointer walk outward from the ideal count visits candidates in
-        // ascending own-cost order, so the first own-cost past the incumbent
-        // ends the whole slot.
-        while below >= 0 || above <= upper {
-            let count: Int
+        // Because the continuous relaxation is convex in this slot's share
+        // count around `idealBuy / price`, the first pruned count on either
+        // side prunes every further count on that side.
+        while below >= 0 || above <= maxAffordable {
+            let pickBelow: Bool
             if below >= 0,
-               above > upper || abs(Double(below) * price - buyAmount) <= abs(Double(above) * price - buyAmount) {
-                count = below
-                below -= 1
+               above > maxAffordable
+                || abs(Double(below) * price - idealBuy) <= abs(Double(above) * price - idealBuy) {
+                pickBelow = true
             } else {
-                count = above
-                above += 1
+                pickBelow = false
             }
 
-            let ownCost = abs(Double(count) * price - buyAmount)
-            if cost + ownCost > bestCost + Self.moneyEpsilon { break }
-
-            let nextRemaining = remaining - Double(count) * price
-            let unspendable = max(0, suffixBuy[depth + 1] - nextRemaining)
-            if cost + ownCost + unspendable > bestCost + Self.moneyEpsilon { continue }
-
+            let count = pickBelow ? below : above
+            let spend = Double(count) * price
             counts[slot] = count
-            search(depth: depth + 1, counts: &counts, cost: cost + ownCost, remaining: nextRemaining)
+            post[slot] = values[slot] + spend
+
+            let childLowerBound = continuousRelaxation(
+                post: post,
+                available: childAvailable,
+                spendSoFar: spendSoFar + spend,
+                remaining: remaining - spend
+            ).objective
+
+            if childLowerBound > bestObjective + Self.moneyEpsilon {
+                if pickBelow {
+                    below = -1
+                } else {
+                    above = maxAffordable + 1
+                }
+            } else {
+                if pickBelow {
+                    below -= 1
+                } else {
+                    above += 1
+                }
+                search(
+                    depth: depth + 1,
+                    counts: &counts,
+                    post: &post,
+                    spendSoFar: spendSoFar + spend,
+                    remaining: remaining - spend
+                )
+                if didReachNodeCap { break }
+            }
+        }
+
+        counts[slot] = 0
+        post[slot] = values[slot]
+    }
+
+    private mutating func considerLeaf(
+        counts: [Int],
+        post: [Double],
+        spendSoFar: Double,
+        remaining: Double
+    ) {
+        let leaf = evaluateLeaf(post: post, spendSoFar: spendSoFar, remaining: remaining)
+        let improved = leaf.objective < bestObjective - Self.moneyEpsilon
+        let tiedButFuller = abs(leaf.objective - bestObjective) <= Self.moneyEpsilon
+            && leaf.totalSpend > bestSpend + Self.moneyEpsilon
+        if improved || tiedButFuller {
+            bestObjective = min(bestObjective, leaf.objective)
+            bestSpend = leaf.totalSpend
+            bestCounts = counts
+            bestSpends = leaf.spends
         }
     }
 
-    /// Valid optimistic completion cost for order[depth...]: the larger of
-    /// "Buy Amounts the remaining budget cannot cover" and the sum of each
-    /// holding's best own cost if it had the whole remaining budget.
-    private func lowerBound(depth: Int, remaining: Double) -> Double {
-        var independentSum = 0.0
-        for position in depth..<order.count {
-            let slot = order[position]
-            let price = prices[slot]
-            let buyAmount = buyAmounts[slot]
-            let maxAffordable = Int((remaining / price + 1e-9).rounded(.down))
-            let floorCount = Int((buyAmount / price + 1e-9).rounded(.down))
-            if maxAffordable <= floorCount {
-                independentSum += max(0, buyAmount - Double(maxAffordable) * price)
+    private func evaluateLeaf(
+        post: [Double],
+        spendSoFar: Double,
+        remaining: Double
+    ) -> (objective: Double, totalSpend: Double, spends: [Double]) {
+        let fractionalSpends = waterFillFractional(post: post, remaining: remaining)
+        var finalPost = post
+        var spends = [Double](repeating: 0, count: values.count)
+        var totalSpend = spendSoFar
+
+        for index in values.indices {
+            if usesWholeShares[index] {
+                spends[index] = post[index] - values[index]
             } else {
-                independentSum += min(
-                    max(0, buyAmount - Double(floorCount) * price),
-                    Double(floorCount + 1) * price - buyAmount
-                )
+                let added = fractionalSpends[index]
+                spends[index] = added
+                finalPost[index] += added
+                totalSpend += added
             }
         }
-        return max(independentSum, suffixBuy[depth] - remaining)
+
+        let drift = ContributionCalculator.weightedRMSDrift(postValues: finalPost, weights: weights)
+        let objective = drift + lambda * (budget - totalSpend)
+        return (objective, totalSpend, spends)
+    }
+
+    /// Water-fills fractional holdings within `remaining`. When whole-share
+    /// holdings are also present, fractional holdings stop at their exact
+    /// post-contribution target weight rather than absorbing leftover whole-
+    /// share cash past target; when every active holding is fractional, the
+    /// full remaining budget is water-filled.
+    private func waterFillFractional(post: [Double], remaining: Double) -> [Double] {
+        var result = [Double](repeating: 0, count: values.count)
+        guard !fractionalIndices.isEmpty, remaining > Self.ratioEpsilon else {
+            return result
+        }
+
+        let sorted = fractionalIndices.sorted { post[$0] / weights[$0] < post[$1] / weights[$1] }
+
+        let totalToSpend: Double
+        if allFractional {
+            totalToSpend = remaining
+        } else {
+            let baseTotal = post.reduce(0, +)
+            var targetSpend = 0.0
+            var weightSum = 0.0
+            var valueSum = 0.0
+
+            for (offset, index) in sorted.enumerated() {
+                weightSum += weights[index]
+                valueSum += post[index]
+                let candidateTotal = (baseTotal - valueSum) / (1 - weightSum)
+                guard candidateTotal > baseTotal + Self.ratioEpsilon else { continue }
+
+                let fillsCurrent = post[index] / weights[index] <= candidateTotal + 1e-9
+                let stopsBeforeNext = offset + 1 == sorted.count
+                    || post[sorted[offset + 1]] / weights[sorted[offset + 1]] >= candidateTotal - 1e-9
+                if fillsCurrent && stopsBeforeNext {
+                    targetSpend = max(0, candidateTotal - baseTotal)
+                    break
+                }
+            }
+            totalToSpend = min(remaining, targetSpend)
+        }
+
+        guard totalToSpend > Self.ratioEpsilon else { return result }
+
+        var weightSum = 0.0
+        var valueSum = 0.0
+        var waterLevel = 0.0
+        for (offset, index) in sorted.enumerated() {
+            weightSum += weights[index]
+            valueSum += post[index]
+            let candidateLevel = (valueSum + totalToSpend) / weightSum
+            if offset + 1 == sorted.count
+                || candidateLevel <= post[sorted[offset + 1]] / weights[sorted[offset + 1]] + Self.ratioEpsilon {
+                waterLevel = candidateLevel
+                break
+            }
+        }
+
+        for index in sorted {
+            result[index] = max(0, waterLevel * weights[index] - post[index])
+        }
+        return result
+    }
+
+    /// Admissible lower bound on the objective over all completions from this
+    /// node: relaxes every remaining spendable holding to continuous dollars
+    /// and solves the piecewise-convex water-filling problem in closed form.
+    /// Also returns the minimizing water level to center outward branching.
+    private func continuousRelaxation(
+        post: [Double],
+        available: [Int],
+        spendSoFar: Double,
+        remaining: Double
+    ) -> (objective: Double, waterLevel: Double) {
+        let baseTotal = post.reduce(0, +)
+        var bestObjective = ContributionCalculator.weightedRMSDrift(postValues: post, weights: weights)
+            + lambda * (budget - spendSoFar)
+        var bestWaterLevel = 0.0
+
+        guard !available.isEmpty, remaining > Self.ratioEpsilon else {
+            return (bestObjective, bestWaterLevel)
+        }
+
+        let sorted = available.sorted { post[$0] / weights[$0] < post[$1] / weights[$1] }
+
+        var baseErrors = [Double](repeating: 0, count: values.count)
+        var totalBaseSquared = 0.0
+        for index in values.indices where weights[index] > 0 {
+            let diff = post[index] - weights[index] * baseTotal
+            baseErrors[index] = diff
+            totalBaseSquared += (diff * diff) / weights[index]
+        }
+
+        var weightSum = 0.0
+        var valueSum = 0.0
+        var activeBaseSquared = 0.0
+
+        for (offset, index) in sorted.enumerated() {
+            weightSum += weights[index]
+            valueSum += post[index]
+            let diff = baseErrors[index]
+            activeBaseSquared += (diff * diff) / weights[index]
+
+            let lowRaw = (post[index] / weights[index]) * weightSum - valueSum
+            if lowRaw > remaining + 1e-9 { break }
+
+            let highRaw: Double = if offset + 1 == sorted.count {
+                remaining
+            } else {
+                (post[sorted[offset + 1]] / weights[sorted[offset + 1]]) * weightSum - valueSum
+            }
+            if highRaw < lowRaw - 1e-9 { continue }
+
+            let low = max(0, min(remaining, lowRaw))
+            let high = max(low, min(remaining, highRaw))
+
+            let groupDiff = valueSum - weightSum * baseTotal
+            let otherSquared = max(0, totalBaseSquared - activeBaseSquared)
+            let c = (groupDiff * groupDiff) / weightSum + otherSquared
+
+            if 1 - weightSum <= Self.ratioEpsilon {
+                let candidate = max(0, c).squareRoot() + lambda * (budget - spendSoFar - high)
+                if candidate < bestObjective {
+                    bestObjective = candidate
+                    bestWaterLevel = (valueSum + high) / weightSum
+                }
+                continue
+            }
+
+            let a = (1 - weightSum) / weightSum
+            let b = (2 * groupDiff) / weightSum + 2 * zeroTargetValue
+
+            let evaluate = { (x: Double) in
+                let squared = max(0, a * x * x + b * x + c)
+                let candidate = squared.squareRoot() + lambda * (budget - spendSoFar - x)
+                if candidate < bestObjective {
+                    bestObjective = candidate
+                    bestWaterLevel = (valueSum + x) / weightSum
+                }
+            }
+
+            evaluate(low)
+            evaluate(high)
+
+            if a > lambda * lambda + Self.ratioEpsilon {
+                let vertex = -b / (2 * a)
+                let minSquared = max(0, c - (b * b) / (4 * a))
+                let stationary = vertex + lambda * (minSquared / (a * (a - lambda * lambda))).squareRoot()
+                if stationary > low && stationary < high {
+                    evaluate(stationary)
+                }
+            }
+        }
+
+        return (bestObjective, bestWaterLevel)
+    }
+
+    private static func wholeShareFloor(_ ratio: Double) -> Int {
+        let floored = (ratio + 1e-9).rounded(.down)
+        guard floored.isFinite, floored > 0 else { return 0 }
+        guard floored < Double(Int.max) else { return Int.max }
+        return Int(floored)
     }
 }
