@@ -6,7 +6,8 @@
 # 凭据只通过环境变量传给 App，不会打印。scheme 放在 xcuserdata 下，不入库。
 #
 # 用法: bash scripts/use-real-holdings.sh [设备名或 UDID]
-#   默认使用当前开着的模拟器。这台上还没装 App 时，会先构建并安装当前代码。
+#   默认使用当前开着的模拟器。这台上还没装 App，或已装版本缺少签名 entitlements /
+#   不是可注入凭据的 Debug 版时，会先构建并安装当前代码。
 #   可以用环境变量 BITTERN_LOCAL_SCHEME 指定其他 scheme 文件。
 set -euo pipefail
 
@@ -72,6 +73,30 @@ print(device["udid"], device["state"], device["name"], sep="\t")
 ' "$1"
 }
 
+has_keychain_entitlements() {
+  local app_path=$1
+  local binary="$app_path/Bittern"
+  if [ ! -f "$binary" ]; then
+    return 1
+  fi
+  if otool -l "$binary" 2>/dev/null | grep 'sectname __entitlements' > /dev/null; then
+    return 0
+  fi
+  if codesign -d --entitlements - --xml "$app_path" 2>/dev/null | grep '<plist' > /dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+supports_credential_injection() {
+  local app_path=$1
+  local targets=("$app_path/Bittern")
+  if [ -f "$app_path/Bittern.debug.dylib" ]; then
+    targets+=("$app_path/Bittern.debug.dylib")
+  fi
+  grep -a 'BITTERN_SNAPTRADE_CLIENT_ID' "${targets[@]}" > /dev/null 2>&1
+}
+
 # ── 凭据：先读出来，缺了就直接失败，不做后面的事 ─────────────────────────
 if [ ! -f "$LOCAL_SCHEME" ]; then
   echo "找不到本地 scheme：$LOCAL_SCHEME" >&2
@@ -89,9 +114,19 @@ if [ "$STATE" != "Booted" ]; then
   xcrun simctl bootstatus "$UDID" -b > /dev/null
 fi
 
-# ── App：已经装了就不动它，避免覆盖正在用的版本 ──────────────────────────
-if ! xcrun simctl get_app_container "$UDID" "$BUNDLE_ID" > /dev/null 2>&1; then
-  echo "==> $NAME 上还没装 Bittern，构建并安装当前代码"
+# ── App：已装且支持凭据注入和 Keychain 就不动它，避免覆盖正在用的版本 ──
+APP_PATH=$(xcrun simctl get_app_container "$UDID" "$BUNDLE_ID" app 2>/dev/null || true)
+REBUILD_REASON=""
+if [ -z "$APP_PATH" ]; then
+  REBUILD_REASON="$NAME 上还没装 Bittern"
+elif ! has_keychain_entitlements "$APP_PATH"; then
+  REBUILD_REASON="$NAME 上已装的 Bittern 缺少签名 entitlements（写 Keychain 会报 -34018）"
+elif ! supports_credential_injection "$APP_PATH"; then
+  REBUILD_REASON="$NAME 上已装的 Bittern 不是可注入凭据的 Debug 版"
+fi
+
+if [ -n "$REBUILD_REASON" ]; then
+  echo "==> ${REBUILD_REASON}，构建并安装当前代码"
   xcodebuild -project Bittern.xcodeproj -scheme Bittern -configuration Debug \
     -destination "platform=iOS Simulator,id=$UDID" \
     -derivedDataPath "$DERIVED" build -quiet
