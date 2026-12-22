@@ -517,28 +517,41 @@ private struct PerformanceLineChart<Point: Hashable>: View {
     /// The line for VoiceOver, over the plot: each point's date and value,
     /// and the audio graph. SwiftUI only makes it when something reads the
     /// screen.
+    ///
+    /// While values are hidden there is no line to read. Labelling its points
+    /// "Hidden" is not enough: VoiceOver sums up a long line from the values
+    /// it is plotted at, and the audio graph plays them.
     private func spokenLine(plotFrame: CGRect, geometry: PerformanceChartGeometry) -> some View {
-        Color.clear
-            .frame(width: plotFrame.width, height: plotFrame.height)
-            .accessibilityRepresentation {
-                Chart {
-                    ForEach(points.indices, id: \.self) { index in
-                        if let position = geometry.positions[index] {
-                            LineMark(
-                                x: .value("Time", position),
-                                y: .value("Value", geometry.values[index])
-                            )
-                            .accessibilityLabel(selectionLabel(points[index]))
-                            .accessibilityValue(valueLabel?(geometry.values[index]) ?? "Hidden")
+        Group {
+            if let valueLabel {
+                Color.clear
+                    .accessibilityRepresentation {
+                        Chart {
+                            ForEach(points.indices, id: \.self) { index in
+                                if let position = geometry.positions[index] {
+                                    LineMark(
+                                        x: .value("Time", position),
+                                        y: .value("Value", geometry.values[index])
+                                    )
+                                    .accessibilityLabel(selectionLabel(points[index]))
+                                    .accessibilityValue(valueLabel(geometry.values[index]))
+                                }
+                            }
                         }
+                        .chartXScale(domain: geometry.xDomain)
+                        .chartYScale(domain: geometry.yDomain)
+                        .chartXAxis(.hidden)
+                        .chartYAxis(.hidden)
                     }
-                }
-                .chartXScale(domain: geometry.xDomain)
-                .chartYScale(domain: geometry.yDomain)
-                .chartXAxis(.hidden)
-                .chartYAxis(.hidden)
+            } else {
+                Color.clear
+                    .accessibilityElement()
+                    .accessibilityLabel("Chart")
+                    .accessibilityValue("Values hidden")
             }
-            .position(x: plotFrame.midX, y: plotFrame.midY)
+        }
+        .frame(width: plotFrame.width, height: plotFrame.height)
+        .position(x: plotFrame.midX, y: plotFrame.midY)
     }
 
     // MARK: - Cursor
