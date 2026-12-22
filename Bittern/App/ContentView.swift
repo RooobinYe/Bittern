@@ -31,6 +31,7 @@ struct ContentView: View {
                 repository: dependencies.repository,
                 loadCachedSnapshot: dependencies.loadCachedSnapshot,
                 saveCachedSnapshot: dependencies.saveCachedSnapshot,
+                flushCachedSnapshot: dependencies.flushCachedSnapshot,
                 deleteCachedSnapshot: dependencies.deleteCachedSnapshot,
                 networkMonitor: dependencies.networkMonitor,
                 warmCachedLogos: { snapshot in

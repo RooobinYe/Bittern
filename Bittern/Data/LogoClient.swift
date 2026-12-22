@@ -9,7 +9,6 @@
 
 import Foundation
 import OSLog
-import SwiftDraw
 import UIKit
 
 nonisolated struct LogoClient: Sendable {
@@ -182,19 +181,12 @@ nonisolated struct LogoClient: Sendable {
     private static func decodeImage(data: Data, mimeType: String, url: URL) -> UIImage? {
         let image: UIImage?
         if mimeType.lowercased().contains("svg") || url.pathExtension.lowercased() == "svg" {
-            guard let svg = SVG(data: data),
-                  svg.size.width > 0, svg.size.height > 0,
-                  svg.size.width.isFinite, svg.size.height.isFinite
-            else {
+            do {
+                image = UIImage(cgImage: try LogoSVG(data: data).image(longestSide: maximumRasterSize))
+            } catch {
+                AppLog.images.warning("Logo SVG not drawn: \(String(describing: error), privacy: .public)")
                 return nil
             }
-            let longest = max(svg.size.width, svg.size.height)
-            let targetSize = CGSize(
-                width: max((svg.size.width / longest * maximumRasterSize).rounded(), 1),
-                height: max((svg.size.height / longest * maximumRasterSize).rounded(), 1)
-            )
-            // Always pass an explicit scale so SwiftDraw never reads UIScreen.main.scale via DispatchQueue.main.sync.
-            image = svg.rasterize(size: targetSize, scale: 1)
         } else {
             image = UIImage(data: data)
         }

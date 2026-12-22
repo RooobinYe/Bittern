@@ -124,18 +124,56 @@ struct TradingViewSessionCalendar {
         return days
     }
 
+    /// A trading day that stays the latest one from `start` until `end`, or
+    /// the lack of one.
+    struct LatestTradingDay {
+        let day: HoldingMarketSession?
+        let start: Date
+        let end: Date
+
+        func contains(_ date: Date) -> Bool {
+            start <= date && date < end
+        }
+    }
+
+    /// The latest trading day whose `opening` isn't after `date`, looking
+    /// back two weeks and ahead `daysAhead` dates (a session can open the
+    /// evening before its date), and for how long the answer holds: until
+    /// the next opening, or the exchange's next midnight, when another date
+    /// comes into view.
+    private func latestTradingDay(
+        at date: Date,
+        daysAhead: Int,
+        opening: (HoldingMarketSession) -> Date
+    ) -> LatestTradingDay {
+        let today = calendar.startOfDay(for: date)
+        var end = calendar.date(byAdding: .day, value: 1, to: today) ?? date
+        for offset in stride(from: daysAhead, through: -14, by: -1) {
+            guard let midnight = calendar.date(byAdding: .day, value: offset, to: today),
+                  let day = tradingDay(on: calendar.dateComponents([.year, .month, .day], from: midnight))
+            else { continue }
+            if opening(day) <= date {
+                return LatestTradingDay(day: day, start: max(opening(day), today), end: end)
+            }
+            end = min(end, opening(day))
+        }
+        return LatestTradingDay(day: nil, start: today, end: end)
+    }
+
     /// The trading day under way at `now`, or else the latest one that has
     /// started: after the close it stays the day that just ended until the
     /// next one begins. It carries the overnight session that follows it.
-    func latestTradingDay(startedBy now: Date) -> HoldingMarketSession? {
-        guard let from = calendar.date(byAdding: .day, value: -14, to: now),
-              let through = calendar.date(byAdding: .day, value: 1, to: now),
-              var day = tradingDays(from: from, through: through).last(where: { $0.start <= now })
-        else {
-            return nil
-        }
+    func latestTradingDay(startedBy now: Date) -> LatestTradingDay {
+        let latest = latestTradingDay(at: now, daysAhead: 1, opening: \.start)
+        guard var day = latest.day else { return latest }
         day.overnight = overnight(after: day)
-        return day
+        return LatestTradingDay(day: day, start: latest.start, end: latest.end)
+    }
+
+    /// The trading day whose regular session is under way at `time`, or else
+    /// the latest one whose regular session has started.
+    func latestRegularSession(startedBy time: Date) -> LatestTradingDay {
+        latestTradingDay(at: time, daysAhead: 0, opening: \.regularStart)
     }
 
     /// The overnight session between `day` and the next trading day: the
@@ -143,9 +181,7 @@ struct TradingViewSessionCalendar {
     /// earlier than `day` ends.
     func overnight(after day: HoldingMarketSession) -> DateInterval? {
         guard let night,
-              let from = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: day.regularStart)),
-              let through = calendar.date(byAdding: .day, value: 14, to: from),
-              let next = tradingDays(from: from, through: through).first
+              let next = nextTradingDay(after: day)
         else {
             return nil
         }
@@ -167,19 +203,16 @@ struct TradingViewSessionCalendar {
         return DateInterval(start: start, end: clampedEnd)
     }
 
-    /// When a regular-session price that TradingView stamps `time` traded.
-    /// Out of session TradingView stamps the close with the end of the whole
-    /// trading day; the price itself is the regular close, so it is moved to
-    /// the session's last second, where it belongs to the last bar.
-    func regularTradeTime(for time: Date) -> Date {
-        guard !tradesAroundTheClock,
-              let from = calendar.date(byAdding: .day, value: -14, to: time),
-              let day = tradingDays(from: from, through: time).last(where: { $0.regularStart <= time }),
-              time >= day.regularEnd
-        else {
-            return time
+    /// The next trading day within two weeks of `day`.
+    private func nextTradingDay(after day: HoldingMarketSession) -> HoldingMarketSession? {
+        let midnight = calendar.startOfDay(for: day.regularStart)
+        for offset in 1...15 {
+            if let date = calendar.date(byAdding: .day, value: offset, to: midnight),
+               let next = tradingDay(on: calendar.dateComponents([.year, .month, .day], from: date)) {
+                return next
+            }
         }
-        return day.regularEnd.addingTimeInterval(-1)
+        return nil
     }
 
     /// The regular, pre-market and post-market periods of every trading

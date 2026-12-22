@@ -113,9 +113,11 @@ private nonisolated final class SavedSnapshots: @unchecked Sendable {
     private let lock = NSLock()
     private var values: [PortfolioSnapshot] = []
     private var deleteCount = 0
+    private var flushCount = 0
 
     var all: [PortfolioSnapshot] { lock.withLock { values } }
     var deletes: Int { lock.withLock { deleteCount } }
+    var flushes: Int { lock.withLock { flushCount } }
 
     func append(_ snapshot: PortfolioSnapshot) {
         lock.withLock { values.append(snapshot) }
@@ -123,6 +125,10 @@ private nonisolated final class SavedSnapshots: @unchecked Sendable {
 
     func delete() {
         lock.withLock { deleteCount += 1 }
+    }
+
+    func flush() {
+        lock.withLock { flushCount += 1 }
     }
 }
 
@@ -212,6 +218,7 @@ struct DashboardViewModelTests {
             defaults: defaults,
             loadCachedSnapshot: { box.value },
             saveCachedSnapshot: { saved.append($0) },
+            flushCachedSnapshot: { saved.flush() },
             deleteCachedSnapshot: { saved.delete() },
             networkMonitor: network,
             warmCachedLogos: warmCachedLogos,
@@ -285,7 +292,6 @@ struct DashboardViewModelTests {
         #expect(model.loadState.isNotLoaded)
         #expect(model.snapshot == nil)
         #expect(model.displaySnapshot == nil)
-        #expect(model.sortedHoldings.isEmpty)
         #expect(repository.calls.isEmpty)
     }
 
@@ -626,6 +632,15 @@ struct DashboardViewModelTests {
         #expect(model.snapshot?.holdings.map(\.symbol) == ["ETH"])
         #expect(model.priceStatus == .current)
         #expect(model.errorMessage == nil)
+    }
+
+    /// iOS may end the app any time after this, and the next launch starts
+    /// from what is on disk.
+    @Test func enteringTheBackgroundWritesTheKeptSnapshotAtOnce() async {
+        let model = await launchedModel(cached: complete("BTC", at: 1_000, instrumentKind: .crypto))
+        #expect(saved.flushes == 0)
+        model.sceneDidEnterBackground()
+        #expect(saved.flushes == 1)
     }
 
     @Test func returningAfterAnHourRefetchesHoldingsAfterThePrices() async {

@@ -377,6 +377,7 @@ private struct PerformanceLineChart<Point: Hashable>: View {
     @Binding var selectedPoint: Point?
 
     @State private var rawSelection: Double?
+    @State private var timeTicksCache = TimeTicksCache()
 
     var body: some View {
         let geometry = PerformanceChartGeometry(
@@ -407,27 +408,18 @@ private struct PerformanceLineChart<Point: Hashable>: View {
                     .accessibilityHidden(true)
             }
 
-            ForEach(Array(runs.enumerated()), id: \.offset) { runIndex, run in
-                ForEach(run.indices, id: \.self) { index in
-                    if let position = geometry.positions[index] {
-                        LineMark(
-                            x: .value("Time", position),
-                            y: .value("Value", geometry.values[index]),
-                            series: .value("Run", runIndex)
-                        )
-                        // Dimmed by mixing into the background rather than
-                        // by opacity, so overlapping run ends don't darken.
-                        .foregroundStyle(
-                            run.isDimmed
-                                ? color(for: run.style).mix(with: background, by: 0.8)
-                                : color(for: run.style)
-                        )
-                        .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
-                        .accessibilityLabel(selectionLabel(points[index]))
-                        .accessibilityValue(valueLabel?(geometry.values[index]) ?? "Hidden")
-                    }
-                }
-            }
+            // One plot for the whole line: a mark for every point costs more
+            // to draw than everything else on the screen.
+            LinePlot(
+                vertices(of: runs, in: geometry),
+                x: .value("Time", \Vertex.position),
+                y: .value("Value", \Vertex.value),
+                series: .value("Run", \Vertex.run)
+            )
+            .foregroundStyle(\Vertex.color)
+            .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+            // It can't name its points; `spokenLine` does.
+            .accessibilityHidden(true)
         }
         .chartXScale(domain: geometry.xDomain)
         .chartYScale(domain: geometry.yDomain)
@@ -468,6 +460,7 @@ private struct PerformanceLineChart<Point: Hashable>: View {
         .chartOverlay { proxy in
             GeometryReader { reader in
                 if let plotAnchor = proxy.plotFrame {
+                    spokenLine(plotFrame: reader[plotAnchor], geometry: geometry)
                     cursor(
                         plotFrame: reader[plotAnchor],
                         proxy: proxy,
@@ -490,6 +483,62 @@ private struct PerformanceLineChart<Point: Hashable>: View {
                 AccessibilityNotification.Announcement(announcement(for: newValue)).post()
             }
         }
+    }
+
+    // MARK: - Line
+
+    /// A point of the line as one run draws it. Points where two runs meet
+    /// are in both.
+    private struct Vertex {
+        let position: Double
+        let value: Double
+        let run: Int
+        let color: Color
+    }
+
+    private func vertices(
+        of runs: [PerformanceChartRun],
+        in geometry: PerformanceChartGeometry
+    ) -> [Vertex] {
+        runs.enumerated().flatMap { runIndex, run in
+            // Dimmed by mixing into the background rather than by opacity,
+            // so overlapping run ends don't darken.
+            let color = run.isDimmed
+                ? color(for: run.style).mix(with: background, by: 0.8)
+                : color(for: run.style)
+            return run.indices.compactMap { index in
+                geometry.positions[index].map { position in
+                    Vertex(position: position, value: geometry.values[index], run: runIndex, color: color)
+                }
+            }
+        }
+    }
+
+    /// The line for VoiceOver, over the plot: each point's date and value,
+    /// and the audio graph. SwiftUI only makes it when something reads the
+    /// screen.
+    private func spokenLine(plotFrame: CGRect, geometry: PerformanceChartGeometry) -> some View {
+        Color.clear
+            .frame(width: plotFrame.width, height: plotFrame.height)
+            .accessibilityRepresentation {
+                Chart {
+                    ForEach(points.indices, id: \.self) { index in
+                        if let position = geometry.positions[index] {
+                            LineMark(
+                                x: .value("Time", position),
+                                y: .value("Value", geometry.values[index])
+                            )
+                            .accessibilityLabel(selectionLabel(points[index]))
+                            .accessibilityValue(valueLabel?(geometry.values[index]) ?? "Hidden")
+                        }
+                    }
+                }
+                .chartXScale(domain: geometry.xDomain)
+                .chartYScale(domain: geometry.yDomain)
+                .chartXAxis(.hidden)
+                .chartYAxis(.hidden)
+            }
+            .position(x: plotFrame.midX, y: plotFrame.midY)
     }
 
     // MARK: - Cursor
@@ -560,25 +609,62 @@ private struct PerformanceLineChart<Point: Hashable>: View {
 
     // MARK: - Time axis
 
-    private func timeTicks(in geometry: PerformanceChartGeometry) -> [PerformanceChartTimeTick] {
-        let calendar = Calendar.autoupdatingCurrent
-        let ticks: [PerformanceChartTimeTick]
+    /// Finding calendar boundaries is the slowest part of drawing the chart,
+    /// which happens for every move of a finger along it, and they only
+    /// change with what is listed here.
+    private struct TimeTicksInput: Equatable {
+        let dates: [Date]
+        let unit: PerformanceChartAxisUnit
+        let timeDomain: PriceChartTimeDomain?
+        let xDomain: ClosedRange<Double>
+        let calendar: Calendar
+    }
 
+    private final class TimeTicksCache {
+        private var last: (input: TimeTicksInput, ticks: [PerformanceChartTimeTick])?
+
+        func ticks(
+            for input: TimeTicksInput,
+            make: (TimeTicksInput) -> [PerformanceChartTimeTick]
+        ) -> [PerformanceChartTimeTick] {
+            if let last, last.input == input { return last.ticks }
+            let ticks = make(input)
+            last = (input, ticks)
+            return ticks
+        }
+    }
+
+    private func timeTicks(in geometry: PerformanceChartGeometry) -> [PerformanceChartTimeTick] {
+        let dates: [Date]
+        let timeDomain: PriceChartTimeDomain?
         switch xScale {
         case .unavailable:
             return []
         case .indexed:
-            ticks = PerformanceChartTimeAxis.indexedTicks(
-                dates: points.map(date),
-                unit: axisUnit,
-                calendar: calendar
-            )
+            dates = points.map(date)
+            timeDomain = nil
         case .time(let domain, _):
+            dates = []
+            timeDomain = domain
+        }
+        let input = TimeTicksInput(
+            dates: dates,
+            unit: axisUnit,
+            timeDomain: timeDomain,
+            xDomain: geometry.xDomain,
+            calendar: .current
+        )
+        return timeTicksCache.ticks(for: input, make: Self.timeTicks(for:))
+    }
+
+    private static func timeTicks(for input: TimeTicksInput) -> [PerformanceChartTimeTick] {
+        let ticks: [PerformanceChartTimeTick]
+        if let domain = input.timeDomain {
             ticks = PerformanceChartTimeAxis.hourBoundaries(
                 from: domain.start,
                 to: domain.end,
-                visibleDuration: geometry.xDomain.upperBound - geometry.xDomain.lowerBound,
-                calendar: calendar
+                visibleDuration: input.xDomain.upperBound - input.xDomain.lowerBound,
+                calendar: input.calendar
             )
             .compactMap { boundary in
                 // A boundary in a no-trade gap has no place on the axis.
@@ -586,9 +672,14 @@ private struct PerformanceLineChart<Point: Hashable>: View {
                     PerformanceChartTimeTick(position: $0, date: boundary, kind: .time)
                 }
             }
+        } else {
+            ticks = PerformanceChartTimeAxis.indexedTicks(
+                dates: input.dates,
+                unit: input.unit,
+                calendar: input.calendar
+            )
         }
-
-        return PerformanceChartTimeAxis.spaced(ticks, in: geometry.xDomain)
+        return PerformanceChartTimeAxis.spaced(ticks, in: input.xDomain)
     }
 
     private func timeLabel(for tick: PerformanceChartTimeTick) -> String {
@@ -766,9 +857,15 @@ nonisolated struct PerformanceChartGeometry {
     }
 
     func nearestIndex(to position: Double) -> Int? {
-        positions.indices
-            .filter { positions[$0] != nil }
-            .min { abs(positions[$0]! - position) < abs(positions[$1]! - position) }
+        var nearest: (index: Int, distance: Double)?
+        for (index, candidate) in positions.enumerated() {
+            guard let candidate else { continue }
+            let distance = abs(candidate - position)
+            if distance < nearest?.distance ?? .infinity {
+                nearest = (index, distance)
+            }
+        }
+        return nearest?.index
     }
 
     /// Round values for the value axis, such as 40.4, 40.6 and 40.8: the
@@ -815,7 +912,7 @@ nonisolated struct PerformanceChartGeometry {
 
 /// A stretch of the line drawn in one style.
 nonisolated struct PerformanceChartRun: Equatable {
-    let indices: [Int]
+    fileprivate(set) var indices: [Int]
     let style: PerformanceChartLineStyle
     /// After the selected point, the line fades so the selection stands out.
     let isDimmed: Bool
@@ -848,11 +945,7 @@ nonisolated enum PerformanceChartRuns {
                last.indices.last == start,
                last.style == style,
                last.isDimmed == isDimmed {
-                runs[runs.count - 1] = PerformanceChartRun(
-                    indices: last.indices + [end],
-                    style: style,
-                    isDimmed: isDimmed
-                )
+                runs[runs.count - 1].indices.append(end)
             } else {
                 runs.append(PerformanceChartRun(indices: [start, end], style: style, isDimmed: isDimmed))
             }

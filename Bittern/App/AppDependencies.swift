@@ -14,6 +14,7 @@ struct AppDependencies {
     var networkMonitor: any NetworkMonitor = SystemNetworkMonitor()
     var loadCachedSnapshot: @Sendable () async -> PortfolioSnapshot? = { await PortfolioCache.loadAsync() }
     var saveCachedSnapshot: @Sendable (PortfolioSnapshot) -> Void = { PortfolioCache.save($0) }
+    var flushCachedSnapshot: @Sendable () -> Void = { PortfolioCache.flush() }
     var deleteCachedSnapshot: @Sendable () throws -> Void = { try PortfolioCache.clear() }
 
     static func live() -> AppDependencies {
@@ -33,17 +34,23 @@ struct AppDependencies {
         DebugSnapTradeCredentialsInjector.injectIfConfigured(into: credentialsStore)
         #endif
 
+        let marketData = TradingViewClient(
+            session: session,
+            serverStore: serverStore,
+            currentDate: currentDate
+        )
+        if credentialsStore.credentials != nil {
+            // The launch is about to ask for prices.
+            marketData.connectAhead()
+        }
+
         return AppDependencies(
             credentialsStore: credentialsStore,
             repository: LivePortfolioRepository(
                 makeSnapTradeClient: { credentials in
                     SnapTradeClient(credentials: credentials, session: session, currentDate: currentDate)
                 },
-                marketData: TradingViewClient(
-                    session: session,
-                    serverStore: serverStore,
-                    currentDate: currentDate
-                ),
+                marketData: marketData,
                 currentDate: currentDate
             ),
             logoSource: .remote(
@@ -71,6 +78,7 @@ struct AppDependencies {
             networkMonitor: FixedNetworkMonitor(isOnline: scenario.isOnline),
             loadCachedSnapshot: { cached },
             saveCachedSnapshot: { _ in },
+            flushCachedSnapshot: {},
             deleteCachedSnapshot: {}
         )
     }

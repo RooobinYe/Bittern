@@ -45,13 +45,15 @@ struct LivePortfolioRepository: PortfolioRepository {
         AppLog.portfolio.debug(
             "Loading quotes assets=\(quoteRequests.count, privacy: .public)"
         )
+        // Neither needs the other, so they load at the same time.
+        async let loadingDividends = loadDividendActivities(of: accounts, from: snapTrade)
         let quoteBatch = quoteRequests.isEmpty
             ? MarketQuoteBatch.empty
             : try await marketData.quotes(for: quoteRequests)
         let quotes = quoteBatch.quotes
         AppLog.portfolio.debug("Loaded quotes=\(quotes.count, privacy: .public)")
 
-        let dividends = await loadDividendActivities(of: accounts, from: snapTrade)
+        let dividends = await loadingDividends
 
         var mismatches: [PortfolioCurrencyMismatch] = []
         let holdings = positions.map { position -> PortfolioHolding in
