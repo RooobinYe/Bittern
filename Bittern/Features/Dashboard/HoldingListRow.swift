@@ -5,7 +5,35 @@
 
 import SwiftUI
 
+/// One holding on the dashboard. It takes what it shows rather than the
+/// portfolio and the time those come from, so a row nothing changed in isn't
+/// drawn again when the others get new prices.
 struct HoldingListRow: View {
+    /// The extended-hours session under way, and the change in it.
+    struct ExtendedHours: Equatable {
+        enum Session {
+            case preMarket
+            case postMarket
+            case overnight
+        }
+
+        let session: Session
+        let change: HoldingExtendedHoursChange
+
+        static func active(in holding: PortfolioHolding, at now: Date) -> ExtendedHours? {
+            if let change = holding.activePreMarketChange(at: now) {
+                return ExtendedHours(session: .preMarket, change: change)
+            }
+            if let change = holding.activePostMarketChange(at: now) {
+                return ExtendedHours(session: .postMarket, change: change)
+            }
+            if let change = holding.activeOvernightChange(at: now) {
+                return ExtendedHours(session: .overnight, change: change)
+            }
+            return nil
+        }
+    }
+
     private struct ExtendedHoursPresentation {
         let change: HoldingExtendedHoursChange
         let systemImage: String
@@ -15,12 +43,12 @@ struct HoldingListRow: View {
     }
 
     let holding: PortfolioHolding
-    /// The holding's share of the shown portfolio, when known.
-    let allocation: Double?
+    /// The holding's share of the shown portfolio as text, when known.
+    let allocation: String?
+    let extendedHours: ExtendedHours?
     let performanceMode: PerformanceMode
     let isPrivacyEnabled: Bool
     let color: Color
-    let marketTime: Date
 
     @ScaledMetric(relativeTo: .title3) private var iconSize: CGFloat = 40
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -35,37 +63,33 @@ struct HoldingListRow: View {
     }
 
     private var extendedHoursPresentation: ExtendedHoursPresentation? {
-        if let change = holding.activePreMarketChange(at: marketTime) {
+        guard let extendedHours else { return nil }
+        switch extendedHours.session {
+        case .preMarket:
             return ExtendedHoursPresentation(
-                change: change,
+                change: extendedHours.change,
                 systemImage: "sunrise.fill",
                 primaryColor: .orange,
                 secondaryColor: .yellow,
                 accessibilityName: "Pre-market"
             )
-        }
-
-        if let change = holding.activePostMarketChange(at: marketTime) {
+        case .postMarket:
             return ExtendedHoursPresentation(
-                change: change,
+                change: extendedHours.change,
                 systemImage: "sunset.fill",
                 primaryColor: .indigo,
                 secondaryColor: .orange,
                 accessibilityName: "Post-market"
             )
-        }
-
-        if let change = holding.activeOvernightChange(at: marketTime) {
+        case .overnight:
             return ExtendedHoursPresentation(
-                change: change,
+                change: extendedHours.change,
                 systemImage: "moon.stars.fill",
                 primaryColor: .indigo,
                 secondaryColor: .yellow,
                 accessibilityName: "Overnight"
             )
         }
-
-        return nil
     }
 
     var body: some View {
@@ -195,7 +219,7 @@ struct HoldingListRow: View {
     }
 
     private var allocationText: String {
-        allocation.map { PortfolioFormat.percent($0) } ?? PortfolioFormat.missing
+        allocation ?? PortfolioFormat.missing
     }
 
     /// Nil while values are hidden.

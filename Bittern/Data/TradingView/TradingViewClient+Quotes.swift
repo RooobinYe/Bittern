@@ -86,9 +86,9 @@ extension TradingViewClient {
             AppLog.marketData.warning("Quote symbol=\(symbol) updateMode=\(mode, privacy: .public)")
         }
 
-        let calendar: TradingViewSessionCalendar
+        let hours: TradingViewTradingHours
         do {
-            calendar = try TradingViewSessionCalendar(
+            hours = try tradingHours.hours(
                 timeZone: fields["timezone"]?.string,
                 subsessions: fields["subsessions"],
                 holidays: fields["session_holidays"]?.string
@@ -112,7 +112,7 @@ extension TradingViewClient {
             )
         }
 
-        let marketSession = calendar.tradesAroundTheClock ? nil : calendar.latestTradingDay(startedBy: now)
+        let marketSession = hours.latestTradingDay(startedBy: now)
         let extendedHours = extendedHoursQuote(
             fields: fields,
             regularClose: price,
@@ -130,7 +130,7 @@ extension TradingViewClient {
                 regularMarketPreviousClose: previousClose,
                 preMarket: extendedHours.quote?.extendedHoursSession == .preMarket ? extendedHours.quote : nil,
                 postMarket: extendedHours.quote?.extendedHoursSession == .postMarket ? extendedHours.quote : nil,
-                regularMarketTime: priceTime.map(calendar.regularTradeTime(for:)),
+                regularMarketTime: priceTime.map(hours.regularTradeTime(for:)),
                 marketSession: marketSession,
                 overnight: extendedHours.quote?.extendedHoursSession == .overnight ? extendedHours.quote : nil,
                 logoURL: logoURL

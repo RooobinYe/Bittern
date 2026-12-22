@@ -114,10 +114,11 @@ struct DashboardContent: View {
             }
         case .loaded(let snapshot):
             PaneGeometryReader { size, fold in
+                let portfolio = viewModel.displaySnapshot ?? snapshot
                 DashboardVisualContent(
-                    portfolio: viewModel.displaySnapshot ?? snapshot,
+                    portfolio: portfolio,
                     scopeTitle: viewModel.selectedProviderName,
-                    sortedHoldings: viewModel.sortedHoldings,
+                    sortedHoldings: viewModel.sortOption.sorted(portfolio.holdings, by: viewModel.performanceMode),
                     performanceMode: viewModel.performanceMode,
                     sortOption: viewModel.sortOption,
                     minimumMarketValue: viewModel.minPriceThreshold,
@@ -195,7 +196,8 @@ struct DashboardVisualContent: View {
     /// Nil when rendering the exported image.
     let controls: DashboardControls?
 
-    @State private var marketTime = Date()
+    /// Counts the sessions that ended while shown, to draw without them.
+    @State private var endedSessions = 0
     @Environment(\.allocationLensMotion) private var sharedLensMotion
     @State private var fallbackLensMotion = AllocationLensMotion()
 
@@ -203,24 +205,18 @@ struct DashboardVisualContent: View {
         sharedLensMotion ?? fallbackLensMotion
     }
 
-    /// The bands' colors, so a holding without a logo matches its band.
-    private var holdingColorLookup: [String: Color] {
-        BitternTheme.holdingAllocationColors(for: portfolio.holdings)
-    }
-
     /// When the next pre-market, post-market or overnight session shown in
     /// a row ends, so the row can stop showing it.
-    private var nextExtendedHoursBoundary: Date? {
-        sortedHoldings.flatMap { holding in
-            [
-                holding.activePreMarketChange(at: marketTime)?.sessionEnd,
-                holding.activePostMarketChange(at: marketTime)?.sessionEnd,
-                holding.activeOvernightChange(at: marketTime)?.sessionEnd
-            ].compactMap { $0 }
-        }.min()
+    private func nextExtendedHoursBoundary(after now: Date) -> Date? {
+        sortedHoldings
+            .compactMap { HoldingListRow.ExtendedHours.active(in: $0, at: now)?.change.sessionEnd }
+            .min()
     }
 
     var body: some View {
+        let _ = endedSessions
+        let boundary = nextExtendedHoursBoundary(after: Date())
+
         content
             // Fallback when DashboardVisualContent is hosted outside ContentView.
             .overlay {
@@ -228,17 +224,14 @@ struct DashboardVisualContent: View {
                     LiftedAllocationLens(motion: fallbackLensMotion)
                 }
             }
-            .onChange(of: portfolio.lastUpdated) { _, _ in
-                marketTime = Date()
-            }
-            .task(id: nextExtendedHoursBoundary) {
-                guard let boundary = nextExtendedHoursBoundary else { return }
+            .task(id: boundary) {
+                guard let boundary else { return }
                 do {
                     try await Task.sleep(for: .seconds(max(boundary.timeIntervalSinceNow, 0)))
                 } catch {
                     return
                 }
-                marketTime = Date()
+                endedSessions += 1
             }
     }
 
@@ -326,7 +319,11 @@ struct DashboardVisualContent: View {
     }
 
     private func holdingsSection(controls: DashboardControls?) -> some View {
-        VStack(spacing: 0) {
+        // The bands' colors, so a holding without a logo matches its band.
+        let colors = BitternTheme.holdingAllocationColors(for: portfolio.holdings)
+        let now = Date()
+
+        return VStack(spacing: 0) {
             HoldingsHeader(
                 performanceMode: performanceMode,
                 sortOption: sortOption,
@@ -340,7 +337,17 @@ struct DashboardVisualContent: View {
                     .padding(.top, 24)
             } else {
                 ForEach(sortedHoldings) { holding in
-                    holdingRow(for: holding, interactive: controls != nil)
+                    holdingRow(
+                        HoldingListRow(
+                            holding: holding,
+                            allocation: portfolio.allocation(of: holding).map { PortfolioFormat.percent($0) },
+                            extendedHours: .active(in: holding, at: now),
+                            performanceMode: performanceMode,
+                            isPrivacyEnabled: isPrivacyEnabled,
+                            color: colors[holding.id] ?? BitternTheme.unallocatedHoldingColor
+                        ),
+                        interactive: controls != nil
+                    )
 
                     if holding.id != sortedHoldings.last?.id {
                         Divider()
@@ -352,30 +359,19 @@ struct DashboardVisualContent: View {
     }
 
     @ViewBuilder
-    private func holdingRow(for holding: PortfolioHolding, interactive: Bool) -> some View {
-        let content = row(for: holding)
+    private func holdingRow(_ row: HoldingListRow, interactive: Bool) -> some View {
+        let content = row
             .padding(.horizontal, DashboardLayoutMetrics.horizontalInset)
             .padding(.vertical, DashboardLayoutMetrics.holdingRowVerticalPadding)
 
         if interactive {
-            NavigationLink(value: HoldingRoute(holdingID: holding.id)) {
+            NavigationLink(value: HoldingRoute(holdingID: row.holding.id)) {
                 content
             }
             .buttonStyle(HoldingRowButtonStyle())
         } else {
             content
         }
-    }
-
-    private func row(for holding: PortfolioHolding) -> HoldingListRow {
-        HoldingListRow(
-            holding: holding,
-            allocation: portfolio.allocation(of: holding),
-            performanceMode: performanceMode,
-            isPrivacyEnabled: isPrivacyEnabled,
-            color: holdingColorLookup[holding.id] ?? BitternTheme.unallocatedHoldingColor,
-            marketTime: marketTime
-        )
     }
 
     /// Why the list is empty when the minimum market value hides every

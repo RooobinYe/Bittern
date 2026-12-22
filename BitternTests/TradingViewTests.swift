@@ -63,6 +63,7 @@ struct TradingViewSessionCalendarTests {
         subsessions: FakeMarket.usStockSubsessions,
         holidays: FakeMarket.usHolidays
     )
+    private var hours: TradingViewTradingHours { TradingViewTradingHours(calendar: calendar) }
 
     private func day(_ month: Int, _ day: Int) -> DateComponents {
         DateComponents(year: 2026, month: month, day: day)
@@ -108,8 +109,8 @@ struct TradingViewSessionCalendarTests {
     }
 
     @Test func afterTheCloseTheLatestDayStaysUntilTheNextBegins() throws {
-        let sunday = try #require(calendar.latestTradingDay(startedBy: time(11, 8, 11)))
-        let mondayPreMarket = try #require(calendar.latestTradingDay(startedBy: time(11, 9, 4, 30)))
+        let sunday = try #require(hours.latestTradingDay(startedBy: time(11, 8, 11)))
+        let mondayPreMarket = try #require(hours.latestTradingDay(startedBy: time(11, 9, 4, 30)))
 
         #expect(sunday.regularStart == time(11, 6, 9, 30))
         #expect(mondayPreMarket.regularStart == time(11, 9, 9, 30))
@@ -118,8 +119,8 @@ struct TradingViewSessionCalendarTests {
     /// The overnight session leads into the next trading day: after Friday
     /// it runs from Sunday 20:00 to Monday's pre-market.
     @Test func theOvernightSessionFollowsTheTradingDay() throws {
-        let sundayNight = try #require(calendar.latestTradingDay(startedBy: time(11, 8, 23, 15)))
-        let tuesdayNight = try #require(calendar.latestTradingDay(startedBy: time(11, 10, 21)))
+        let sundayNight = try #require(hours.latestTradingDay(startedBy: time(11, 8, 23, 15)))
+        let tuesdayNight = try #require(hours.latestTradingDay(startedBy: time(11, 10, 21)))
 
         #expect(sundayNight.regularStart == time(11, 6, 9, 30))
         #expect(sundayNight.overnight == DateInterval(start: time(11, 8, 20), end: time(11, 9, 4)))
@@ -137,8 +138,54 @@ struct TradingViewSessionCalendarTests {
     /// Out of session TradingView stamps the regular close with the end of
     /// the trading day; it belongs to the session's last second.
     @Test func aCloseStampedAfterHoursMovesIntoTheSession() {
-        #expect(calendar.regularTradeTime(for: time(11, 6, 19, 59)) == time(11, 6, 16).addingTimeInterval(-1))
-        #expect(calendar.regularTradeTime(for: time(11, 6, 11, 15)) == time(11, 6, 11, 15))
+        #expect(hours.regularTradeTime(for: time(11, 6, 19, 59)) == time(11, 6, 16).addingTimeInterval(-1))
+        #expect(hours.regularTradeTime(for: time(11, 6, 11, 15)) == time(11, 6, 11, 15))
+    }
+
+    /// Whatever was looked up before, each instant gets the day a search of
+    /// the calendar around it finds.
+    @Test func rememberedTradingDaysMatchTheCalendar() throws {
+        let remembering = hours
+        var instants: [Date] = []
+        // Across a daylight-saving change, two weekends, a holiday and a
+        // shortened day.
+        for hour in stride(from: 0, to: 40 * 24, by: 1) {
+            instants.append(time(10, 25, 0).addingTimeInterval(Double(hour) * 3_600))
+            instants.append(time(10, 25, 0).addingTimeInterval(Double(hour) * 3_600 + 1_799))
+        }
+
+        for now in instants + instants.reversed() {
+            let from = now.addingTimeInterval(-14 * 86_400)
+            var expected = calendar.tradingDays(from: from, through: now.addingTimeInterval(86_400))
+                .last { $0.start <= now }
+            if let day = expected {
+                expected?.overnight = calendar.overnight(after: day)
+            }
+            #expect(remembering.latestTradingDay(startedBy: now) == expected)
+
+            let regular = calendar.tradingDays(from: from, through: now).last { $0.regularStart <= now }
+            let isClosed = regular.map { now >= $0.regularEnd } ?? false
+            #expect(
+                remembering.regularTradeTime(for: now)
+                    == (isClosed ? regular!.regularEnd.addingTimeInterval(-1) : now)
+            )
+        }
+    }
+
+    @Test func hoursAreReadAgainOnlyWhenTheyChange() throws {
+        let cache = TradingViewTradingHoursCache()
+        func read(holidays: String) throws -> TradingViewTradingHours {
+            try cache.hours(
+                timeZone: "America/New_York",
+                subsessions: FakeMarket.usStockSubsessions,
+                holidays: holidays
+            )
+        }
+
+        let first = try read(holidays: "20261126")
+        #expect(try read(holidays: "20261126") === first)
+        #expect(try read(holidays: "20261126,20261225") !== first)
+        #expect(throws: TradingViewError.self) { try read(holidays: "soon") }
     }
 
     @Test func aroundTheClockHasNoTradingDay() throws {
@@ -149,7 +196,7 @@ struct TradingViewSessionCalendarTests {
         )
 
         #expect(crypto.tradesAroundTheClock)
-        #expect(crypto.latestTradingDay(startedBy: time(11, 8, 11)) == nil)
+        #expect(TradingViewTradingHours(calendar: crypto).latestTradingDay(startedBy: time(11, 8, 11)) == nil)
     }
 
     @Test(arguments: ["0930-1600:89", "9:30-16:00", "2500-2600"])
@@ -360,6 +407,34 @@ struct TradingViewQuoteTests {
         }
         #expect(server.messages(named: "quote_create_session").count == 2)
         #expect(server.messages(named: "quote_add_symbols").count == 2)
+    }
+
+    /// At launch the main thread is busy with the first frame, so opening
+    /// the connection mustn't need it.
+    @Test @MainActor func connectingAheadNeedsNoMainThreadAndIsJoinedByTheFirstRequest() async throws {
+        let server = FakeTradingViewServer(quotes: ["AAPL": FakeMarket.stockQuote()])
+        let client = server.client(at: marketTime(day: 6, hour: 11))
+
+        client.connectAhead()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while server.socketCount == 0, ContinuousClock.now < deadline { usleep(1_000) }
+        #expect(server.socketCount == 1)
+
+        let batch = try await client.quotes(for: [MarketQuoteRequest(symbol: "AAPL", instrumentKind: .stock)])
+        #expect(batch.quotes["AAPL"] != nil)
+        #expect(server.socketCount == 1)
+    }
+
+    @Test func aFailureToConnectAheadIsLeftBehind() async throws {
+        let server = FakeTradingViewServer(quotes: ["AAPL": FakeMarket.stockQuote()])
+        server.setRefusesConnections(true)
+        let client = server.client(at: marketTime(day: 6, hour: 11))
+        client.connectAhead()
+        try await eventually { server.hosts.count == 1 }
+
+        server.setRefusesConnections(false)
+        let batch = try await client.quotes(for: [MarketQuoteRequest(symbol: "AAPL", instrumentKind: .stock)])
+        #expect(batch.quotes["AAPL"] != nil)
     }
 
     @Test func theConnectionIsLiveOnlyWhileASocketIsOpen() async throws {

@@ -91,8 +91,6 @@ nonisolated enum TradingViewFrame: Equatable, Sendable {
 }
 
 nonisolated enum TradingViewFraming {
-    private static let marker = Array("~m~".utf16)
-
     static func encode(_ payload: String) -> String {
         "~m~\(payload.utf16.count)~m~\(payload)"
     }
@@ -107,7 +105,19 @@ nonisolated enum TradingViewFraming {
     /// The frames in one packet. A packet that doesn't parse whole is
     /// rejected rather than read in part.
     static func decode(_ packet: String) throws -> [TradingViewFrame] {
-        let units = Array(packet.utf16)
+        // In ASCII, as nearly every packet is, bytes and UTF-16 code units
+        // count the same, and the bytes need no conversion.
+        if packet.utf8.count == packet.utf16.count {
+            return try frames(in: Array(packet.utf8), as: UTF8.self)
+        }
+        return try frames(in: Array(packet.utf16), as: UTF16.self)
+    }
+
+    private static func frames<Encoding: Unicode.Encoding>(
+        in units: [Encoding.CodeUnit],
+        as encoding: Encoding.Type
+    ) throws -> [TradingViewFrame] {
+        let marker: [Encoding.CodeUnit] = [0x7E, 0x6D, 0x7E]
         var frames: [TradingViewFrame] = []
         var index = 0
 
@@ -133,7 +143,7 @@ nonisolated enum TradingViewFraming {
             try expectMarker()
             guard index + length <= units.count else { throw TradingViewError.malformedFrame }
 
-            let payload = String(decoding: units[index..<index + length], as: UTF16.self)
+            let payload = String(decoding: units[index..<index + length], as: encoding)
             index += length
             frames.append(payload.hasPrefix("~h~") ? .heartbeat(payload) : .message(payload))
         }
@@ -143,12 +153,7 @@ nonisolated enum TradingViewFraming {
     /// The message a frame's payload holds, or nil for payloads that aren't
     /// method calls, such as the server's greeting.
     static func message(from payload: String) throws -> TradingViewMessage? {
-        let value: JSONValue
-        do {
-            value = try JSONDecoder().decode(JSONValue.self, from: Data(payload.utf8))
-        } catch {
-            throw TradingViewError.malformedFrame
-        }
+        let value = try JSONValue(parsing: payload)
         guard let method = value["m"]?.string else { return nil }
         return TradingViewMessage(method: method, params: value["p"]?.array ?? [])
     }

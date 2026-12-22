@@ -30,18 +30,9 @@ jobs:
           sudo xcode-select -s "$xcode"
           xcodebuild -version
 
-      - name: Cache Swift packages
-        uses: actions/cache@v6
-        with:
-          path: build/SourcePackages
-          key: spm-${{ runner.os }}-${{ hashFiles('Bittern.xcodeproj/project.pbxproj') }}
-          restore-keys: |
-            spm-${{ runner.os }}-
-
       # Release is where the optimizer surfaces its own warnings; both
-      # configurations must stay warning-free. SWIFT_TREAT_WARNINGS_AS_ERRORS
-      # is configured on the Bittern and BitternTests targets rather than the
-      # command line so remote SPM packages keep Xcode's -suppress-warnings.
+      # configurations must stay warning-free: the Bittern and BitternTests
+      # targets set SWIFT_TREAT_WARNINGS_AS_ERRORS.
       # Build arm64 only and skip dSYM and index generation since this job only
       # verifies compilation.
       - name: Build Release
@@ -49,7 +40,6 @@ jobs:
           xcodebuild build \
             -project Bittern.xcodeproj -scheme Bittern -configuration Release \
             -destination 'generic/platform=iOS Simulator' \
-            -clonedSourcePackagesDirPath build/SourcePackages \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
             DEBUG_INFORMATION_FORMAT=dwarf \
             COMPILER_INDEX_STORE_ENABLE=NO \
@@ -68,14 +58,6 @@ jobs:
           sudo xcode-select -s "$xcode"
           xcodebuild -version
 
-      - name: Cache Swift packages
-        uses: actions/cache@v6
-        with:
-          path: build/SourcePackages
-          key: spm-${{ runner.os }}-${{ hashFiles('Bittern.xcodeproj/project.pbxproj') }}
-          restore-keys: |
-            spm-${{ runner.os }}-
-
       # Compile both Bittern and BitternTests in Debug without booting an iOS
       # simulator (cold-booting iOS 27.2 takes 5+ minutes on the 3-core runner);
       # unit tests run locally on Mac in ~20s.
@@ -84,7 +66,6 @@ jobs:
           xcodebuild build-for-testing \
             -project Bittern.xcodeproj -scheme Bittern -configuration Debug \
             -destination 'generic/platform=iOS Simulator' \
-            -clonedSourcePackagesDirPath build/SourcePackages \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
             COMPILER_INDEX_STORE_ENABLE=NO \
             ENABLE_PREVIEWS=NO \

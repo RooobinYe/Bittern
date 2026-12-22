@@ -26,6 +26,7 @@ struct TradingViewClient {
     let checkLogoRoute: LogoRouteCheck
     let connection: TradingViewConnection
     let quoteFeed: TradingViewQuoteFeed
+    let tradingHours = TradingViewTradingHoursCache()
 
     /// - Parameter makeSocket: Opens a socket to a server. Each new
     ///   connection goes to the server saved in `serverStore` at that time.
@@ -69,6 +70,16 @@ struct TradingViewClient {
     /// `TradingViewConnection.isLive`.
     func isConnected() async -> Bool {
         await connection.isLive
+    }
+
+    /// Starts opening the connection before anything needs it, off the main
+    /// thread: the handshake can take most of a second, which the first
+    /// request then doesn't wait for. If it fails, that request opens
+    /// another and reports what goes wrong.
+    func connectAhead() {
+        Task.detached(priority: .userInitiated) { [connection] in
+            _ = try? await connection.connect()
+        }
     }
 
     /// Saves `server` and drops the open connection, so every request from

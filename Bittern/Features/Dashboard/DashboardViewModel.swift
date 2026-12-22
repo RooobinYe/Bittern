@@ -140,6 +140,7 @@ final class DashboardViewModel {
     private let defaults: UserDefaults
     private let loadCachedSnapshot: @Sendable () async -> PortfolioSnapshot?
     private let saveCachedSnapshot: @Sendable (PortfolioSnapshot) -> Void
+    private let flushCachedSnapshot: @Sendable () -> Void
     private let deleteCachedSnapshot: @Sendable () throws -> Void
     private let networkMonitor: any NetworkMonitor
     private let warmCachedLogos: @Sendable (PortfolioSnapshot) async -> Void
@@ -233,6 +234,7 @@ final class DashboardViewModel {
         initialSnapshot: PortfolioSnapshot? = nil,
         loadCachedSnapshot: @escaping @Sendable () async -> PortfolioSnapshot?,
         saveCachedSnapshot: @escaping @Sendable (PortfolioSnapshot) -> Void,
+        flushCachedSnapshot: @escaping @Sendable () -> Void = {},
         deleteCachedSnapshot: @escaping @Sendable () throws -> Void,
         networkMonitor: any NetworkMonitor,
         warmCachedLogos: @escaping @Sendable (PortfolioSnapshot) async -> Void = { _ in },
@@ -244,6 +246,7 @@ final class DashboardViewModel {
         self.defaults = defaults
         self.loadCachedSnapshot = loadCachedSnapshot
         self.saveCachedSnapshot = saveCachedSnapshot
+        self.flushCachedSnapshot = flushCachedSnapshot
         self.deleteCachedSnapshot = deleteCachedSnapshot
         self.networkMonitor = networkMonitor
         self.warmCachedLogos = warmCachedLogos
@@ -299,10 +302,6 @@ final class DashboardViewModel {
     /// number shows every holding.
     func setMinimumMarketValue(_ value: Double) {
         minPriceThreshold = value.isFinite ? max(value, 0) : 0
-    }
-
-    var sortedHoldings: [PortfolioHolding] {
-        sortOption.sorted(displaySnapshot?.holdings ?? [], by: performanceMode)
     }
 
     /// Holdings across every account (no provider filter) with the minimum
@@ -647,10 +646,12 @@ final class DashboardViewModel {
         updateLiveRefresh(refreshingFirst: true)
     }
 
-    /// Live refresh stops in the background.
+    /// Live refresh stops in the background, and the last prices are kept
+    /// before the app may be suspended.
     func sceneDidEnterBackground() {
         isForeground = false
         stopLiveRefresh()
+        flushCachedSnapshot()
     }
 
     /// Starts or stops live refresh to match whether it can run: in the
