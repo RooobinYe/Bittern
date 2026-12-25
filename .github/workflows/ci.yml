@@ -17,6 +17,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  check-rules:
+    name: Check Rules
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check architecture and test-isolation rules
+        run: bash scripts/check-rules.sh
+
   build-release:
     name: Build Release
     runs-on: xcode-27
